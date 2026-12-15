@@ -46,4 +46,5 @@ server/*.log
 
 # Project specific
 test_*.py
+!server/tests/test_*.py
 scratch/
