@@ -1,15 +1,55 @@
+import logging
+import uuid
+from functools import lru_cache
+
 import jwt
-import base64
 from fastapi import Depends, HTTPException, status, Query
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlmodel import Session
-import uuid
 
 from app.core.config import settings
 from app.database.client import get_session
 from app.database.models import User
 
+logger = logging.getLogger(__name__)
+
 security = HTTPBearer(auto_error=False)
+
+# Algorithms Supabase uses for asymmetric signing keys.
+ASYMMETRIC_ALGORITHMS = {"ES256", "RS256"}
+
+
+@lru_cache
+def get_jwks_client() -> jwt.PyJWKClient:
+    """Client for the project's public signing keys. It caches keys between requests."""
+    base_url = settings.supabase_url.rstrip("/")
+    return jwt.PyJWKClient(f"{base_url}/auth/v1/.well-known/jwks.json")
+
+
+def verify_token(token: str) -> dict:
+    """
+    Return the claims of a Supabase access token, or raise if it cannot be verified.
+
+    The header's `alg` only picks which of our own keys to check against. A token
+    we have no key for is rejected, never read without verification.
+    """
+    alg = jwt.get_unverified_header(token).get("alg")
+
+    if alg in ASYMMETRIC_ALGORITHMS and settings.supabase_url:
+        key = get_jwks_client().get_signing_key_from_jwt(token).key
+    elif alg == "HS256" and settings.supabase_jwt_secret:
+        key = settings.supabase_jwt_secret
+    else:
+        raise jwt.InvalidAlgorithmError(f"No key configured for algorithm {alg!r}")
+
+    return jwt.decode(
+        token,
+        key,
+        algorithms=[alg],
+        audience="authenticated",
+        options={"require": ["exp", "sub"]},
+    )
+
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
@@ -20,35 +60,8 @@ def get_current_user(
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
     try:
-        print(f"--- DEBUG TOKEN ---")
-        try:
-            print(f"Header: {jwt.get_unverified_header(token)}")
-            print(f"Payload: {jwt.decode(token, options={'verify_signature': False})}")
-        except Exception as e:
-            print(f"Decode error: {e}")
-        print(f"-------------------")
-        # Peek at the token header to check the algorithm
-        unverified_header = jwt.get_unverified_header(token)
-        alg = unverified_header.get("alg", "HS256")
-        
-        if settings.supabase_jwt_secret and alg == "HS256":
-            # Supabase JWT secret is base64-encoded — decode to raw bytes first
-            try:
-                secret_bytes = base64.b64decode(settings.supabase_jwt_secret + "==")
-            except Exception:
-                secret_bytes = settings.supabase_jwt_secret.encode()
-            payload = jwt.decode(
-                token,
-                secret_bytes,
-                algorithms=["HS256"],
-                audience="authenticated"
-            )
-        else:
-            # For development, if no secret is provided OR if Supabase is using RS256 
-            # (which requires fetching JWKS from the Supabase project URL), 
-            # we decode without verification to unblock local development.
-            payload = jwt.decode(token, options={"verify_signature": False})
-            
+        payload = verify_token(token)
+
         user_id_str = payload.get("sub")
         email = payload.get("email")
         user_metadata = payload.get("user_metadata", {})
@@ -74,11 +87,13 @@ def get_current_user(
         return user
         
     except jwt.ExpiredSignatureError:
-        print("Auth failed: Token has expired")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token has expired")
-    except jwt.InvalidTokenError as e:
-        print(f"Auth failed: Invalid token - {e}")
+    except jwt.PyJWKClientConnectionError as e:
+        # Not the user's fault, so do not answer 401: the client signs out on 401.
+        logger.error("Could not fetch Supabase signing keys: %s", e)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Login service unavailable")
+    except jwt.PyJWTError as e:
+        logger.warning("Rejected token: %s", type(e).__name__)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-    except ValueError as e:
-        print(f"Auth failed: Value error - {e}")
+    except ValueError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid subject UUID in token")

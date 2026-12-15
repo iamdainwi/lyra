@@ -1744,7 +1744,10 @@ OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=<model-name>
 
 # Supabase
+# The server needs SUPABASE_URL to verify login tokens. Only projects still on the
+# legacy shared secret also need SUPABASE_JWT_SECRET.
 SUPABASE_URL=<supabase-url>
+# SUPABASE_JWT_SECRET=
 SUPABASE_ANON_KEY=<supabase-anon-key>
 SUPABASE_SERVICE_ROLE_KEY=<server-only-key>
 
